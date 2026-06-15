@@ -11,137 +11,161 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Optional predictor head for the LLM-JEPA "abstraction capabilities" term.
+"""Paper-faithful tied-weights predictor for LLM-JEPA.
 
-Reference: LLM-JEPA (arXiv:2509.14252) §Encoder. The full objective is
+Reference: LLM-JEPA paper (arXiv:2509.14252) §3.1, "The predictor":
 
-    L = (1 - λ) * d( Pred(Enc(Text)), Enc(Code) ) + λ * SIGReg(Enc(pool))
+    "By introducing a special token [PRED] at the end of a given input,
+    we allow for further nonlinear processing of the input hereby producing
+    Pred(·) at the final embedding of the last layer. By reusing the
+    internal weights of the LLM for the prediction task, we greatly reduce
+    the training overhead and architectural design choices. Practically, we
+    append k ∈ {0, . . . , K} predictor tokens to an input prompt and use
+    the embedding of the last predictor token to be Pred(Enc(·)). When
+    k = 0, the predictor is trivial, i.e., Pred(x) = x."
 
-In our default configuration ``k == 0`` so ``Pred`` is the identity, which
-collapses to the alignment loss we already use. Setting ``k > 0`` recovers
-the small learnable predictor: ``k`` PRED tokens cross-attend to Enc(Text)
-through ``n_layers`` layers, then are averaged and projected back to ``d``.
-
-The predictor is a separate ``nn.Module`` and is **not** part of the vLLM-
-loaded policy checkpoint. Its state dict is saved/loaded alongside the LoRA
-adapter under a dedicated key.
+This module is **parameter-free** (no learnable parameters of its own).
+The ``[PRED]`` token's embedding is part of the LLM's own embedding layer
+— that is the "tied weights" property. When ``k = 0`` the predictor is
+identity and ``forward`` must not be called; the caller is expected to use
+``enc_q_cot`` directly.
 """
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
 
+# Special token string used by the paper. Added to the tokenizer on
+# instantiation (when k > 0).
+PRED_TOKEN_STR = "[PRED]"
+
 
 class JEPAPredictor(nn.Module):
-    """k-token predictor on Enc(Text). ``k=0`` is a fast-path identity.
+    """Tied-weights LLM-JEPA predictor. Parameter-free by design.
 
     Args:
-        d: input embedding dim (matches the LLM's hidden_size).
-        d_pred: predictor hidden dim; defaults to ``d``.
-        k: number of learnable PRED tokens. ``0`` → identity (no params,
-            no compute, no gradient).
-        n_layers: number of (cross-attn + self-attn + FFN) layers. Used only
-            when ``k > 0``.
-        n_heads: number of attention heads per layer.
-        dropout: dropout rate.
+        tokenizer: the HuggingFace tokenizer of the policy LLM. We add
+            ``[PRED]`` as a special token (when ``k > 0``) and read back
+            its integer id.
+        llm_module: the policy LLM module (``actor.engine.module``). We
+            resize its input embedding in place to accommodate the new
+            token. Under FSDP, the underlying embedding tensor is the one
+            that grows; FSDP picks up the new shape on the next forward.
+        k: number of ``[PRED]`` tokens to append (``0`` → identity).
     """
 
     def __init__(
         self,
-        d: int,
-        d_pred: int | None = None,
+        tokenizer,
+        llm_module: nn.Module,
         k: int = 0,
-        n_layers: int = 2,
-        n_heads: int = 8,
-        dropout: float = 0.0,
     ) -> None:
         super().__init__()
-        self.d = int(d)
-        self.d_pred = int(d_pred) if d_pred is not None else self.d
         self.k = int(k)
-        self.n_layers = max(1, int(n_layers))
-        self.n_heads = int(n_heads)
+        self.tokenizer = tokenizer
+        self.llm = llm_module
 
         if self.k == 0:
-            # Identity — no learnable parameters, no compute.
+            # Identity — no extra tokens, no embedding resize.
+            self.pred_token_id = None
             return
 
-        # Project Enc(Text) (d) into the predictor's working dim (d_pred) so
-        # the cross-attention keys/values have the same dim as the PRED tokens.
-        self.in_proj = nn.Linear(self.d, self.d_pred)
-
-        # Learnable PRED tokens, initialised small.
-        self.pred_tokens = nn.Parameter(
-            torch.randn(self.k, self.d_pred) * (1.0 / (self.d_pred ** 0.5))
+        # Add [PRED] as a special token. ``add_special_tokens`` returns the
+        # number of NEW tokens added (0 if [PRED] was already present).
+        num_added = tokenizer.add_special_tokens(
+            {"additional_special_tokens": [PRED_TOKEN_STR]}
         )
+        if num_added > 0:
+            # Resize the LLM's embedding layer. ``mean_resizing=True``
+            # initialises the new rows to the column-wise mean of the
+            # existing rows — a sensible starting point for the [PRED]
+            # embedding that avoids scale shock on the first step.
+            llm_module.resize_token_embeddings(len(tokenizer), mean_resizing=True)
 
-        # Stack of (cross-attn + self-attn + FFN) blocks.
-        self.layers = nn.ModuleList()
-        for _ in range(self.n_layers):
-            self.layers.append(
-                nn.ModuleDict(
-                    {
-                        "norm1": nn.LayerNorm(self.d_pred),
-                        "cross_attn": nn.MultiheadAttention(
-                            self.d_pred, self.n_heads, dropout=dropout, batch_first=True
-                        ),
-                        "norm2": nn.LayerNorm(self.d_pred),
-                        "self_attn": nn.MultiheadAttention(
-                            self.d_pred, self.n_heads, dropout=dropout, batch_first=True
-                        ),
-                        "norm3": nn.LayerNorm(self.d_pred),
-                        "ffn": nn.Sequential(
-                            nn.Linear(self.d_pred, 4 * self.d_pred),
-                            nn.GELU(),
-                            nn.Dropout(dropout),
-                            nn.Linear(4 * self.d_pred, self.d_pred),
-                        ),
-                    }
-                )
-            )
-
-        self.out_proj = nn.Linear(self.d_pred, self.d)
+        self.pred_token_id = tokenizer.convert_tokens_to_ids(PRED_TOKEN_STR)
 
     # ------------------------------------------------------------------ API --
-    def forward(self, enc_q_cot: torch.Tensor) -> torch.Tensor:
-        """Apply predictor to Enc(Text).
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run the tied-weights predictor.
+
+        Appends ``k`` ``[PRED]`` tokens to each row of ``input_ids`` and
+        runs the LLM; returns the last-layer hidden state at the last
+        ``[PRED]`` token position. That hidden state is ``Pred(Enc(Text))``.
 
         Args:
-            enc_q_cot: (B, d) Text-side embedding from the LLM's last layer.
+            input_ids: (B, L) Text input token ids.
+            attention_mask: (B, L) 2D padding mask for the Text input.
 
         Returns:
-            (B, d) predicted embedding for the Code side. If ``k=0``, returns
-            ``enc_q_cot`` unchanged.
+            (B, d) ``Pred(Enc(Text))`` — the predictor's output embedding,
+            L2-normalised on dim=-1.
+
+        Raises:
+            RuntimeError: if called when ``k == 0``. The identity path
+                must be handled by the caller (use ``enc_q_cot`` directly).
         """
         if self.k == 0:
-            return enc_q_cot
+            raise RuntimeError(
+                "JEPAPredictor.forward must not be called when k=0. "
+                "Caller should use the identity (enc_q_cot) directly."
+            )
 
-        B = enc_q_cot.shape[0]
-        # Context (length-1 sequence) for cross-attention: (B, 1, d_pred).
-        ctx = self.in_proj(enc_q_cot).unsqueeze(1)
-        # PRED tokens broadcast over the batch: (B, k, d_pred).
-        x = self.pred_tokens.unsqueeze(0).expand(B, -1, -1).contiguous()
-
-        # Causal mask over the k PRED tokens (upper-triangular True = blocked).
-        causal = torch.triu(
-            torch.ones(self.k, self.k, device=x.device, dtype=torch.bool),
-            diagonal=1,
+        # Local import to avoid a circular dep with packed_attention at
+        # module-import time.
+        from verl.experimental.jepa_grpo.packed_attention import (
+            capture_last_layer_hidden,
         )
 
-        for layer in self.layers:
-            # Cross-attention: PRED attends to context.
-            h = layer["norm1"](x)
-            h, _ = layer["cross_attn"](h, ctx, ctx, need_weights=False)
-            x = x + h
+        B, L = input_ids.shape
+        device = input_ids.device
+        dtype = input_ids.dtype
 
-            # Causal self-attention over PRED tokens.
-            h = layer["norm2"](x)
-            h, _ = layer["self_attn"](h, h, h, attn_mask=causal, need_weights=False)
-            x = x + h
+        # Append k [PRED] tokens. Standard left-alignment: real tokens at
+        # [0, L), [PRED] × k at [L, L+k). The 2-D padding mask is extended
+        # with ones (the [PRED] tokens are always real, never padding).
+        pred_block = torch.full(
+            (B, self.k), self.pred_token_id, dtype=dtype, device=device,
+        )
+        extended_input = torch.cat([input_ids, pred_block], dim=1)   # (B, L+k)
+        extended_mask = torch.cat(
+            [
+                attention_mask,
+                torch.ones(
+                    (B, self.k),
+                    dtype=attention_mask.dtype,
+                    device=device,
+                ),
+            ],
+            dim=1,
+        )                                                            # (B, L+k)
 
-            # FFN.
-            x = x + layer["ffn"](layer["norm3"](x))
+        # Resolve the last decoder layer (handles FSDP wrapping). This
+        # matches the worker's `_last_layer` helper exactly.
+        inner = getattr(self.llm, "_fsdp_wrapped_module", self.llm)
+        try:
+            last_layer = inner.model.model.layers[-1]
+        except AttributeError:
+            last_layer = inner.model.layers[-1]
 
-        # Mean over the k PRED tokens: (B, d_pred) → (B, d).
-        x = x.mean(dim=1)
-        return self.out_proj(x)
+        # Forward + capture. We do NOT pass ``output_hidden_states=True``:
+        # the forward hook on the last layer is the deliberate replacement
+        # for the all-layers materialisation cost.
+        with capture_last_layer_hidden(last_layer) as slot:
+            self.llm(
+                input_ids=extended_input,
+                attention_mask=extended_mask,
+                use_cache=False,
+            )
+
+        last_h = slot["hidden"]
+        assert last_h is not None, "last-layer hook did not fire"
+        last_h = last_h.float()                                      # (B, L+k, d)
+
+        # The last [PRED] token sits at position L + k - 1, which is the
+        # very last position of the extended sequence.
+        pred_enc = last_h[:, -1, :]                                   # (B, d)
+        return torch.nn.functional.normalize(pred_enc, dim=-1)

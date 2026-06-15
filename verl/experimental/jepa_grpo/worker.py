@@ -72,22 +72,25 @@ class JEPAActorRolloutRefWorker(ActorRolloutRefWorker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def jepa_init(self, jepa_cfg_dict: dict) -> None:
-        """Initialise JEPA config and (optionally) the predictor head."""
+        """Initialise JEPA config and (optionally) the tied-weights predictor.
+
+        The predictor is the paper-faithful design: it adds a ``[PRED]``
+        special token to the tokenizer, resizes the LLM's embedding layer
+        in place, and uses the LLM itself (no extra parameters) to compute
+        ``Pred(Enc(Text))`` by running a forward over ``[Text; PRED × k]``
+        and reading the last ``[PRED]`` token's hidden state.
+        """
         self.jepa_cfg = JEPARayConfig(**jepa_cfg_dict)
 
         cfg = self.jepa_cfg
         if cfg.use_predictor and cfg.predictor_k > 0:
             from verl.experimental.jepa_grpo.predictor import JEPAPredictor
 
-            d = int(self.actor.engine.module.config.hidden_size)
             self.predictor = JEPAPredictor(
-                d=d,
-                d_pred=d,
+                tokenizer=self.tokenizer,
+                llm_module=self.actor.engine.module,
                 k=cfg.predictor_k,
-                n_layers=cfg.predictor_layers,
-                n_heads=cfg.predictor_heads,
-                dropout=cfg.predictor_dropout,
-            ).to(next(self.actor.engine.module.parameters()).device)
+            )
         else:
             self.predictor = None
 
@@ -263,6 +266,75 @@ class JEPAActorRolloutRefWorker(ActorRolloutRefWorker):
         enc_a_code = torch.cat(all_code_embs, dim=0)
         return enc_q_cot, enc_a_code
 
+    def _predictor_forward(
+        self,
+        cot_input_ids: torch.Tensor,
+        cot_attn_mask: torch.Tensor,
+        cot_lengths: torch.Tensor,
+    ) -> torch.Tensor:
+        """Tied-weights predictor forward.
+
+        For each row, appends ``k`` ``[PRED]`` tokens to the (padded) Text
+        input and runs the LLM; takes the last-layer hidden state at the
+        last ``[PRED]`` token position. That hidden state is
+        ``Pred(Enc(Text))`` — paper-faithful tied-weights design with zero
+        extra parameters.
+
+        Returns:
+            (N, d) L2-normalised ``Pred(Enc(Text))`` embeddings.
+        """
+        cfg = self.jepa_cfg
+        mb = cfg.embed_micro_batch_size
+        device = next(self.actor.engine.module.parameters()).device
+        k = cfg.predictor_k
+        pred_token_id = self.predictor.pred_token_id
+        last_layer = self._last_layer()
+
+        all_preds: list[torch.Tensor] = []
+
+        for start in range(0, cot_input_ids.shape[0], mb):
+            ids = cot_input_ids[start:start + mb].to(device)     # (mb, L_cot)
+            mask = cot_attn_mask[start:start + mb].to(device)    # (mb, L_cot)
+
+            B = ids.shape[0]
+            # Append k [PRED] tokens. The standard 2D padding mask is
+            # extended with ones (the [PRED] tokens are always real, never
+            # pad).
+            pred_block = torch.full(
+                (B, k), pred_token_id, dtype=ids.dtype, device=device,
+            )
+            extended_ids = torch.cat([ids, pred_block], dim=1)   # (mb, L_cot+k)
+            extended_mask = torch.cat(
+                [
+                    mask,
+                    torch.ones(
+                        (B, k), dtype=mask.dtype, device=device,
+                    ),
+                ],
+                dim=1,
+            )                                                   # (mb, L_cot+k)
+
+            # Run the LLM + capture the last layer's hidden state. We do
+            # NOT pass ``output_hidden_states=True`` (deliberate — see
+            # ``capture_last_layer_hidden``).
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16), \
+                    capture_last_layer_hidden(last_layer) as slot:
+                self.actor.engine.module(
+                    input_ids=extended_ids,
+                    attention_mask=extended_mask,
+                    use_cache=False,
+                )
+
+            last_h = slot["hidden"]
+            assert last_h is not None, "last-layer hook did not fire"
+            last_h = last_h.float()                             # (mb, L_cot+k, d)
+            # The last [PRED] token sits at position L_cot + k - 1, which
+            # is the very last position of the extended sequence.
+            pred_enc = last_h[:, -1, :]                          # (mb, d)
+            all_preds.append(F.normalize(pred_enc, dim=-1))
+
+        return torch.cat(all_preds, dim=0)
+
     # --------------------------------------------------------- JEPA update ---
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def jepa_update(self, data: TensorDict) -> TensorDict:
@@ -347,11 +419,16 @@ class JEPAActorRolloutRefWorker(ActorRolloutRefWorker):
                     )
                     extra_metrics["jepa/loss_separate"] = float(loss_sep.detach().cpu())
 
-            # Optional predictor head on the Text side. When k=0 this is the
-            # identity and the forward is free.
+            # Optional predictor head on the Text side. When k=0 the
+            # predictor is the identity (no extra forward) and the Text
+            # side flows through unchanged. When k>0 we run a separate
+            # tied-weights forward over [Text; PRED × k] and take the
+            # last [PRED] token's hidden state as Pred(Enc(Text)).
             enc_q_cot_for_loss = enc_q_cot
-            if self.predictor is not None:
-                enc_q_cot_for_loss = self.predictor(enc_q_cot)
+            if self.predictor is not None and cfg.predictor_k > 0:
+                enc_q_cot_for_loss = self._predictor_forward(
+                    data["cot_input_ids"], data["cot_attn_mask"], data["cot_lengths"]
+                )
 
             # -- LeJEPA loss --
             # The Code side is detached at the loss boundary so it acts as a
@@ -387,31 +464,42 @@ class JEPAActorRolloutRefWorker(ActorRolloutRefWorker):
 
     # --------------------------------------------------- predictor checkpoint --
     def jepa_save_state(self) -> dict:
-        """Return the predictor state dict for inclusion in a checkpoint.
+        """Return the predictor state for inclusion in a checkpoint.
 
-        Empty dict if the predictor is disabled.
+        The paper-faithful tied-weights predictor is **parameter-free** —
+        its only trainable parameters are the LLM's own (saved with the
+        policy checkpoint) and the ``[PRED]`` token's embedding row (also
+        part of the LLM's embedding). Nothing predictor-specific to save
+        beyond the ``pred_token_id`` (an integer, derived from the
+        tokenizer).
         """
-        if self.predictor is None:
+        if self.predictor is None or self.predictor.k == 0:
             return {}
-        return {k: v.detach().cpu() for k, v in self.predictor.state_dict().items()}
+        return {
+            "k": int(self.predictor.k),
+            "pred_token_id": int(self.predictor.pred_token_id),
+        }
 
     def jepa_load_state(self, state: dict) -> None:
-        """Load the predictor state dict. Warn if state is missing for a
-        configured predictor (e.g. resuming a checkpoint on a different config).
+        """Load the predictor state. The tied-weights predictor has nothing
+        to load besides ``k`` and the ``[PRED]`` token id, both of which
+        are re-derived from the tokenizer at ``jepa_init`` time.
+
+        The ``[PRED]`` token's embedding row is restored automatically as
+        part of the LLM's embedding checkpoint (since we resized it in
+        ``jepa_init``).
         """
         if not state:
-            if self.predictor is not None:
+            if self.predictor is not None and self.predictor.k > 0:
                 import logging
                 logging.getLogger(__name__).warning(
                     "jepa_load_state: checkpoint has no predictor state but predictor "
-                    "is configured; predictor will be re-initialised from scratch."
+                    "is configured; [PRED] token's embedding will be re-initialised "
+                    "from the LLM checkpoint's embedding row."
                 )
             return
-        if self.predictor is None:
-            import logging
-            logging.getLogger(__name__).warning(
-                "jepa_load_state: checkpoint has predictor state but predictor is "
-                "not configured; state will be ignored."
-            )
-            return
-        self.predictor.load_state_dict(state)
+        # Nothing else to do — the [PRED] token's embedding is part of the
+        # LLM's embedding layer and is restored by the standard
+        # checkpoint-loading path. k and pred_token_id are re-derived
+        # from the tokenizer in jepa_init.
+        return
