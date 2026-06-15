@@ -8,7 +8,7 @@ defaults:
 jepa:
   enable: true
   alpha: 0.1
-  ema_decay: 0.99
+  ema_decay: 0.99  # deprecated: EMA removed in the packed-forward path
   embed_micro_batch_size: 16
   min_valid_pairs: 2
   sigreg_lambda: 0.1
@@ -17,6 +17,20 @@ jepa:
   t_max: 5.0
   epps_pulley_s: 1.0
   code_system_prompt: "You are a Python programming expert. Solve the following math problem by writing a complete, executable Python program that prints the answer."
+  # LLM-JEPA packing trick: single packed [Text; Code] forward with a
+  # block-diagonal attention mask. Set false to fall back to the two-pass
+  # forward (used by the A/B regression test in development).
+  use_packed_forward: true
+  packed_attention_impl: sdpa  # sdpa | flash_attention_2 | eager
+  # Optional predictor head. k=0 → identity (default, no extra params).
+  use_predictor: false
+  predictor_k: 0
+  predictor_layers: 2
+  predictor_heads: 8
+  predictor_dropout: 0.0
+  predictor_lr_scale: 1.0
+  # A/B regression: when true, run both packed and two-pass and compare losses.
+  compare_packed_vs_separate: false
 
 # ── Algorithm (GRPO, no KL) ─────────────────────────────────────────────────
 algorithm:

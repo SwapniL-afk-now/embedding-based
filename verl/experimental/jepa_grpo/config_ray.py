@@ -32,6 +32,10 @@ class JEPARayConfig:
 
     enable: bool = True
     alpha: float = 0.1
+    # EMA was removed when the LLM-JEPA packing trick was adopted (the packed
+    # forward runs under live LoRA for both views; the Code side is detached
+    # at the loss boundary). The field is kept for backwards-compatible YAML
+    # parsing but is no longer used at runtime.
     ema_decay: float = 0.99
     embed_micro_batch_size: int = 16
     # Minimum number of valid (cot_correct AND code_correct) pairs to skip step
@@ -48,6 +52,33 @@ class JEPARayConfig:
         "Solve the following math problem by writing a complete, executable Python program "
         "that prints the answer. Do not include any natural language explanation outside comments."
     )
+
+    # ---- LLM-JEPA packing (arXiv:2509.14252) ---------------------------------
+    # When True, the JEPA forward runs a single packed [Text; Code] pass with a
+    # block-diagonal attention mask instead of two separate forward passes.
+    use_packed_forward: bool = True
+    # Underlying attention implementation for the packed forward. SDPA is the
+    # recommended default — it natively honours a 4D additive mask with
+    # is_causal=False. FA2 also works (transformers ≥ 4.40) but has a higher
+    # mask memory budget. ``eager`` is a debugging fallback.
+    packed_attention_impl: str = "sdpa"
+
+    # ---- Optional predictor head (LLM-JEPA abstraction term) -----------------
+    # When use_predictor=True and predictor_k>0, a small transformer head
+    # cross-attends k learnable PRED tokens to Enc(Text). predictor_k=0 is the
+    # fast-path identity (matches the pre-packing behaviour exactly).
+    use_predictor: bool = False
+    predictor_k: int = 0
+    predictor_layers: int = 2
+    predictor_heads: int = 8
+    predictor_dropout: float = 0.0
+    predictor_lr_scale: float = 1.0
+
+    # ---- A/B regression (development only) -----------------------------------
+    # When True, run BOTH the packed and the two-pass path on the same inputs
+    # in PHASE 2 and assert their losses agree. Only the packed loss is
+    # backpropagated. Set False for production.
+    compare_packed_vs_separate: bool = False
 
     @classmethod
     def from_config(cls, config: DictConfig | dict | None) -> "JEPARayConfig":
